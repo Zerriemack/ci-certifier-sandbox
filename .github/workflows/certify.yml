@@ -1,0 +1,99 @@
+# Independent certifier (synthetic sandbox). Owner-controlled repo; posts the authoritative check via a GitHub App.
+# Credential separation: only `start` and `decide` hold the App key; the `test` job that executes untrusted product code has
+# NO secrets and an empty token permission set.
+name: independent-certification
+on:
+  workflow_dispatch:
+    inputs:
+      sha: { description: "product commit to certify", required: true }
+permissions: {}
+env:
+  PRODUCT: Zerriemack/ci-certification-sandbox
+  CHECK_NAME: independent-certification
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions: { contents: read }
+    outputs:
+      protected_ok: ${{ steps.p.outputs.protected_ok }}
+      tests_tree: ${{ steps.p.outputs.tests_tree }}
+      canary: ${{ steps.n.outputs.canary }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Protected inputs vs owner-approved baselines (tests tree must be approved)
+        id: p
+        run: |
+          git clone -q --filter=blob:none "https://github.com/$PRODUCT" target && git -C target checkout -q "${{ inputs.sha }}"
+          T=$(git -C target rev-parse "${{ inputs.sha }}:tests")
+          echo "tests_tree=$T" >> "$GITHUB_OUTPUT"
+          if grep -q "\"$T\"" approved/baselines.json; then echo "protected_ok=true" >> "$GITHUB_OUTPUT"; else echo "protected_ok=false" >> "$GITHUB_OUTPUT"; fi
+          echo "tests tree $T; approved: $(cat approved/baselines.json)"
+      - id: n
+        run: echo "canary=test_zz_canary_$(openssl rand -hex 6)" >> "$GITHUB_OUTPUT"
+
+  start:
+    needs: prepare
+    runs-on: ubuntu-latest
+    outputs: { check_id: "${{ steps.c.outputs.id }}" }
+    steps:
+      - id: app
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ vars.CERT_APP_ID }}
+          private-key: ${{ secrets.CERT_APP_PRIVATE_KEY }}
+          owner: Zerriemack
+          repositories: ci-certification-sandbox
+      - id: c
+        env: { GH_TOKEN: "${{ steps.app.outputs.token }}" }
+        run: |
+          id=$(gh api -X POST "repos/$PRODUCT/check-runs" -f name="$CHECK_NAME" -f head_sha="${{ inputs.sha }}" -f status=in_progress \
+               -f "output[title]=certifying" -f "output[summary]=certifier run $GITHUB_RUN_ID" --jq .id)
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+  test:
+    # UNTRUSTED execution: no secrets, no token permissions, no App key.
+    needs: prepare
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Checkout product commit (public, no credentials)
+        run: git clone -q "https://github.com/$PRODUCT" target && git -C target checkout -q "${{ inputs.sha }}"
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.14" }
+      - name: Inject secret canary (must FAIL with nonce)
+        run: |
+          NONCE=$(openssl rand -hex 16); echo "$NONCE" > nonce.txt
+          printf 'def %s():\n    assert False, "CANARY-%s"\n' "${{ needs.prepare.outputs.canary }}" "$NONCE" > "target/tests/${{ needs.prepare.outputs.canary }}.py"
+      - name: Run product tests
+        working-directory: target
+        env: { TOY_SLEEP: "1" }
+        run: pip install -q pytest && python -m pytest -q -p no:cacheprovider --junitxml=../junit.xml tests || true
+      - uses: actions/upload-artifact@v4
+        with: { name: certifier-results, path: "junit.xml\nnonce.txt", retention-days: 7 }
+
+  decide:
+    needs: [prepare, start, test]
+    if: always() && needs.start.result == 'success'
+    runs-on: ubuntu-latest
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: certifier-results, path: res }
+        continue-on-error: true
+      - id: app
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ vars.CERT_APP_ID }}
+          private-key: ${{ secrets.CERT_APP_PRIVATE_KEY }}
+          owner: Zerriemack
+          repositories: ci-certification-sandbox
+      - name: Decide and complete the authoritative check
+        env: { GH_TOKEN: "${{ steps.app.outputs.token }}" }
+        run: |
+          if [ -f res/junit.xml ]; then
+            V=$(python3 tools/decide.py res/junit.xml "$(cat res/nonce.txt)" "${{ needs.prepare.outputs.canary }}" "${{ needs.prepare.outputs.protected_ok }}")
+          else V='{"conclusion":"failure","summary":"no results (test job incomplete)","tests":0}'; fi
+          echo "$V"; C=$(echo "$V" | python3 -c "import json,sys;print(json.load(sys.stdin)['conclusion'])"); S=$(echo "$V" | python3 -c "import json,sys;print(json.load(sys.stdin)['summary'])")
+          gh api -X PATCH "repos/$PRODUCT/check-runs/${{ needs.start.outputs.check_id }}" -f status=completed -f conclusion="$C" \
+             -f "output[title]=$C" -f "output[summary]=$S (tests tree ${{ needs.prepare.outputs.tests_tree }}, certifier run $GITHUB_RUN_ID)"
